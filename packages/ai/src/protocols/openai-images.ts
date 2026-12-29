@@ -1,19 +1,13 @@
 import { Effect, Schema, SchemaGetter, Stream } from "effect"
-import {
-  ImageFinishEvent,
-  type ImageModel,
-  ImageOutputEvent,
-  ImagePartialEvent,
-  type ImageEvent,
-  type ImageRequest,
-} from "../image.js"
+import { ImageFinishEvent, ImageOutputEvent, ImagePartialEvent, type ImageEvent, type ImageRequest } from "../image.js"
 import { Api } from "../api.js"
+import type { Model } from "../model.js"
 import { Media } from "../media.js"
 import { classifyProviderFailure } from "../provider-error.js"
 import { Framing } from "../route/framing.js"
 import { MediaProtocol } from "../route/media-protocol.js"
 import { AIError, mergeJsonRecords, ProviderID, Usage, type OpenString } from "../schema/index.js"
-import { lenient, optionalNull, ProviderShared } from "./shared.js"
+import { JsonObject, lenient, optionalNull, ProviderShared } from "./shared.js"
 import { ImageSizing } from "./utils/image-sizing.js"
 import { MediaInput } from "./utils/media-input.js"
 
@@ -41,7 +35,7 @@ export type OpenAIImageOptions = {
   readonly partialImages?: number
 } & Record<string, unknown>
 
-export type Request = ImageRequest<ImageModel<OpenAIImageOptions>>
+export type Request = ImageRequest<Model<"image", OpenAIImageOptions>>
 
 // ---------------------------------------------------------------------------
 // 2. Response schema
@@ -51,13 +45,16 @@ const TokenDetails = Schema.StructWithRest(Schema.Struct({ image_tokens: lenient
   Schema.Record(Schema.String, Schema.Unknown),
 ])
 
-const NativeUsage = Schema.Struct({
-  input_tokens: Schema.optional(Schema.Number),
-  output_tokens: Schema.optional(Schema.Number),
-  total_tokens: Schema.optional(Schema.Number),
-  input_tokens_details: Schema.optional(TokenDetails),
-  output_tokens_details: Schema.optional(TokenDetails),
-})
+const NativeUsage = Schema.StructWithRest(
+  Schema.Struct({
+    input_tokens: Schema.optional(Schema.Number),
+    output_tokens: Schema.optional(Schema.Number),
+    total_tokens: Schema.optional(Schema.Number),
+    input_tokens_details: Schema.optional(TokenDetails),
+    output_tokens_details: Schema.optional(TokenDetails),
+  }),
+  [JsonObject],
+)
 
 /** What the provider actually rendered; it can differ from the request when `auto` or a default applied. */
 const Settings = {
