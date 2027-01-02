@@ -241,9 +241,9 @@ export function formatDeviceStatusDetails(status: DeviceStatus) {
   if (status.type !== "incompatible") return undefined
   const reason = status.reason
   if (reason.type === "protocol-error")
-    return "worker sent a first message this server can't read; update opencode-worker on that device"
+    return "worker sent a first message this server can't read; update opencode-link on that device"
   const update =
-    reason.worker < reason.server ? "update opencode-worker on that device" : "update OpenCode on this server"
+    reason.worker < reason.server ? "update opencode-link on that device" : "update OpenCode on this server"
   return `worker speaks protocol ${reason.worker}, this server needs ${reason.server}; ${update}`
 }
 
@@ -283,7 +283,7 @@ export function formatDeviceError(error: unknown, id?: string) {
     if (api._tag === "ConflictError") {
       const target = id ?? api.resource
       const label = target === undefined ? "This device" : `Device ${JSON.stringify(target)}`
-      const removeCmd = target === undefined ? "opencode device remove <id>" : `opencode device remove ${target}`
+      const removeCmd = target === undefined ? "opencode link remove <id>" : `opencode link remove ${target}`
       return `${label} is already paired. Run \`${removeCmd}\` first, then add it again.`
     }
     if (api._tag === "ServiceUnavailableError") return api.message
@@ -536,8 +536,8 @@ export function decodeDeviceList(payload: unknown): Array<DeviceInfo> {
 export function decodeDeviceAdd(payload: unknown): DeviceAddResult {
   const container = isRecord(payload) && isRecord(payload.data) ? payload.data : payload
   if (!isRecord(container)) throw new Error("Unexpected response from server when adding device")
-  const code = stringField(container, "code", "words")
-  if (!code) throw new Error("Server response did not include a four-word pairing code")
+  const code = stringField(container, "code")
+  if (!code) throw new Error("Server response did not include a pairing code")
   const id = stringField(container, "id")
   const name = stringField(container, "name")
   const expiresIn = numberField(container, "expires_in", "expiresIn")

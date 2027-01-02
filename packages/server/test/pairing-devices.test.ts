@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { createHash } from "node:crypto"
+import { createHash, createHmac } from "node:crypto"
 import { PassThrough } from "node:stream"
 import { Context, Deferred, Effect, Exit, Layer, Option, Redacted, Scope } from "effect"
 import { TestClock } from "effect/testing"
@@ -10,117 +10,111 @@ import { DeviceStreamTracker } from "@opencode/server/stream-tracker"
 const runWithPairing = <A, E>(eff: Effect.Effect<A, E, ServerPairing.Service | TestClock.TestClock>) =>
   Effect.runPromise(eff.pipe(Effect.provide(Layer.mergeAll(ServerPairing.layer, TestClock.layer()))))
 
-describe("BIP-39 wordlist and four-word code helpers", () => {
-  test("official English BIP-39 wordlist has 2048 sorted words and matches canonical SHA-256", () => {
-    expect(ServerPairing.BIP39_WORDLIST.length).toBe(2048)
-    expect(ServerPairing.BIP39_WORDLIST[0]).toBe("abandon")
-    expect(ServerPairing.BIP39_WORDLIST[2047]).toBe("zoo")
-
-    for (let i = 1; i < ServerPairing.BIP39_WORDLIST.length; i++) {
-      expect(ServerPairing.BIP39_WORDLIST[i - 1] < ServerPairing.BIP39_WORDLIST[i]).toBe(true)
-    }
-
-    const canonicalText = ServerPairing.BIP39_WORDLIST.join("\n") + "\n"
-    const digest = createHash("sha256").update(canonicalText, "utf8").digest("hex")
-    expect(digest).toBe("2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda")
-    expect(digest).toBe(ServerPairing.BIP39_WORDLIST_SHA256)
-  })
-
-  test("encodeWordCode matches blood-p2p opencode-pair/1 golden vectors", () => {
+describe("128-bit pairing token helpers", () => {
+  test("encodePairToken matches blood-p2p opencode-pair-token/1 golden vectors", () => {
     const vectors: ReadonlyArray<readonly [string, string]> = [
-      ["000000000000", "abandon-abandon-abandon-abandon"],
-      ["ffffffffffff", "zoo-zoo-zoo-zoo"],
-      ["f44bf787be60", "violin-garden-tiger-lamp"],
-      ["f44bf787be6f", "violin-garden-tiger-lamp"],
-      ["000004017ff0", "abandon-ability-able-zoo"],
+      ["00112233445566778899aabbccddeeff", "ABEiM0RVZneImaq7zN3u_w"],
+      ["fbfefdfcfbfaf9f8f7f6f5f4f3f2f1f2", "-_79_Pv6-fj39vX08_Lx8g"],
+      ["00000000000000000000000000000000", "AAAAAAAAAAAAAAAAAAAAAA"],
+      ["ffffffffffffffffffffffffffffffff", "_____________________w"],
     ]
     for (const [hex, expected] of vectors) {
-      expect(ServerPairing.encodeWordCode(Buffer.from(hex, "hex"))).toBe(expected)
+      expect(ServerPairing.encodePairToken(Buffer.from(hex, "hex"))).toBe(expected)
     }
-    expect(() => ServerPairing.encodeWordCode(new Uint8Array(5))).toThrow(RangeError)
+    expect(ServerPairing.encodePairToken()).toMatch(/^[A-Za-z0-9_-]{21}[AQgw]$/)
+    expect(() => ServerPairing.encodePairToken(new Uint8Array(15))).toThrow(RangeError)
+    expect(() => ServerPairing.encodePairToken(new Uint8Array(17))).toThrow(RangeError)
   })
 
-  test("parseWordCode matches blood-p2p valid and invalid vectors", () => {
-    const valid = [
-      "violin-garden-tiger-lamp",
-      "  VIOLIN  Garden\tTiGeR\nLAMP  ",
-      "Violin-Garden Tiger-Lamp",
-      "https://host.example/auth/connect/violin-garden-tiger-lamp",
-      "https://host.example:8443/auth/connect/VIOLIN-GARDEN-TIGER-LAMP/?foo=1&bar=2#frag",
-      "http://127.0.0.1:4096/auth/connect/violin-garden-tiger-lamp#section",
-      "/auth/connect/violin-garden-tiger-lamp?x=1",
+  test("parsePairToken matches blood-p2p valid and invalid vectors and stays case-sensitive", () => {
+    const valid: ReadonlyArray<readonly [string, string]> = [
+      ["ABEiM0RVZneImaq7zN3u_w", "00112233445566778899aabbccddeeff"],
+      ["  \tABEiM0RVZneImaq7zN3u_w\r\n ", "00112233445566778899aabbccddeeff"],
+      ["https://opencode.ai/pair#ABEiM0RVZneImaq7zN3u_w", "00112233445566778899aabbccddeeff"],
+      ["https://opencode.ai#ABEiM0RVZneImaq7zN3u_w", "00112233445566778899aabbccddeeff"],
+      ["https://opencode.ai/pair/ignored?x=1#ABEiM0RVZneImaq7zN3u_w", "00112233445566778899aabbccddeeff"],
+      ["https://host.example/auth/connect/ABEiM0RVZneImaq7zN3u_w?x=1", "00112233445566778899aabbccddeeff"],
+      ["https://host.example/auth/connect/ABEiM0RVZneImaq7zN3u_w/", "00112233445566778899aabbccddeeff"],
+      ["https://host.example/auth/connect/ABEiM0RVZneImaq7zN3u_w#", "00112233445566778899aabbccddeeff"],
+      ["/auth/connect/-_79_Pv6-fj39vX08_Lx8g?a=b", "fbfefdfcfbfaf9f8f7f6f5f4f3f2f1f2"],
     ]
-    for (const input of valid) {
-      const parsed = ServerPairing.parseWordCode(input)
+    for (const [input, expectedHex] of valid) {
+      const parsed = ServerPairing.parsePairToken(input)
       expect(parsed.ok).toBe(true)
-      if (parsed.ok) expect(parsed.code).toBe("violin-garden-tiger-lamp")
+      if (parsed.ok) {
+        expect(Buffer.from(parsed.bytes).toString("hex")).toBe(expectedHex)
+      }
     }
 
-    const wrongCount = [
+    // allowUrl: false rejects URLs and paths.
+    expect(
+      ServerPairing.parsePairToken("https://opencode.ai/pair#ABEiM0RVZneImaq7zN3u_w", { allowUrl: false }),
+    ).toEqual({ ok: false, reason: "invalid_token" })
+    expect(ServerPairing.parsePairToken("/auth/connect/ABEiM0RVZneImaq7zN3u_w", { allowUrl: false })).toEqual({
+      ok: false,
+      reason: "invalid_token",
+    })
+
+    // Case is preserved (never lowercased).
+    const lower = ServerPairing.parsePairToken("abeim0rvzneimaq7zn3u_w")
+    expect(lower.ok).toBe(true)
+    if (lower.ok) expect(lower.code).toBe("abeim0rvzneimaq7zn3u_w")
+
+    const invalid = [
       "",
-      "violin-garden-tiger",
-      "violin-garden-tiger-lamp-zoo",
-      "violin--garden-tiger-lamp",
-      "-violin-garden-tiger-lamp",
-      "violin-garden-tiger-lamp-",
-      "https://violin-garden-tiger-lamp",
+      "   ",
+      "ABEiM0RVZneImaq7zN3u_",
+      "ABEiM0RVZneImaq7zN3u_wA",
+      "ABEiM0RVZneImaq7zN3u_w==",
+      "ABEiM0RVZneImaq7zN3u_B",
+      "AAAAAAAAAAAAAAAAAAAAAB",
+      "AAAAAAAAAAAAAAAAAAAAAP",
+      "AAAAAAAAAAAAAAAAAAAAAR",
+      "AAAAAAAAAAAAAAAAAAAAA+",
+      "AAAAAAAAAAAAAAAAAAAAA/",
+      "https://ABEiM0RVZneImaq7zN3u_w",
+      "https://opencode.ai/pair#short",
+      "#ABEiM0RVZneImaq7zN3u_w",
     ]
-    for (const input of wrongCount) {
-      expect(ServerPairing.parseWordCode(input)).toEqual({ ok: false, reason: "wrong_word_count" })
+    for (const input of invalid) {
+      expect(ServerPairing.parsePairToken(input)).toEqual({ ok: false, reason: "invalid_token" })
     }
 
-    expect(ServerPairing.parseWordCode("violin-garden-tiger-notaword")).toEqual({
-      ok: false,
-      reason: "unknown_word",
-      pos: 3,
-    })
-    expect(ServerPairing.parseWordCode("notaword-garden-tiger-lamp")).toEqual({
-      ok: false,
-      reason: "unknown_word",
-      pos: 0,
-    })
-    expect(ServerPairing.parseWordCode("violin-g4rden-tiger-lamp")).toEqual({
-      ok: false,
-      reason: "unknown_word",
-      pos: 1,
-    })
-    expect(ServerPairing.parseWordCode("violin-garden-tiger-lämp")).toEqual({
+    expect(ServerPairing.parsePairToken("AAAAAAAAAAAAAAAAAAAAAé")).toEqual({
       ok: false,
       reason: "non_ascii",
     })
   })
 
-  test("hashWordCode uses opencode-pair.v1.code-hash domain separation", () => {
-    const code = "violin-garden-tiger-lamp"
+  test("hashPairToken uses opencode-pair-token.v1.code-hash domain separation", () => {
+    const token = "ABEiM0RVZneImaq7zN3u_w"
     const expected = createHash("sha256")
-      .update("opencode-pair.v1.code-hash")
+      .update("opencode-pair-token.v1.code-hash")
       .update(Buffer.from([0]))
-      .update(code)
+      .update(token)
       .digest("hex")
-    expect(ServerPairing.hashWordCode(code)).toBe(expected)
+    expect(ServerPairing.hashPairToken(token)).toBe(expected)
+    expect(ServerPairing.hashPairToken(token.toLowerCase())).not.toBe(expected)
   })
 
-  test("normalizeCodeForRedirect canonicalizes valid 4-word codes and passes non-word codes through", () => {
-    expect(ServerPairing.normalizeCodeForRedirect("Violin Garden Tiger Lamp")).toBe("violin-garden-tiger-lamp")
-    expect(ServerPairing.normalizeCodeForRedirect("  VIOLIN\tGARDEN\nTIGER-LAMP  ")).toBe("violin-garden-tiger-lamp")
-    expect(ServerPairing.normalizeCodeForRedirect("violin-garden-tiger-lamp")).toBe("violin-garden-tiger-lamp")
+  test("normalizeCodeForRedirect trims ASCII whitespace only and preserves case", () => {
+    expect(ServerPairing.normalizeCodeForRedirect("ABEiM0RVZneImaq7zN3u_w")).toBe("ABEiM0RVZneImaq7zN3u_w")
+    expect(ServerPairing.normalizeCodeForRedirect("  \tABEiM0RVZneImaq7zN3u_w\r\n ")).toBe("ABEiM0RVZneImaq7zN3u_w")
     expect(ServerPairing.normalizeCodeForRedirect("AbCdEf0123456789_-legacy")).toBe("AbCdEf0123456789_-legacy")
-    expect(ServerPairing.normalizeCodeForRedirect("not-four-words")).toBe("not-four-words")
-    // Path-like inputs are not unwrapped for redirect canonicalization.
-    expect(ServerPairing.normalizeCodeForRedirect("foo/violin-garden-tiger-lamp")).toBe("foo/violin-garden-tiger-lamp")
+    expect(ServerPairing.normalizeCodeForRedirect("foo/ABEiM0RVZneImaq7zN3u_w")).toBe("foo/ABEiM0RVZneImaq7zN3u_w")
   })
 })
 
-describe("ServerPairing legacy compatibility and Devices Phase 1 lifecycle", () => {
-  test("legacy issue/issueLegacy/consume preserves 16-byte base64url codes with no guess limits", () =>
+describe("ServerPairing legacy compatibility and Devices token lifecycle", () => {
+  test("legacy issue/issueLegacy/consume preserves 16-byte base64url codes without an id", () =>
     runWithPairing(
       Effect.gen(function* () {
         const pairing = yield* ServerPairing.Service
         const legacy = yield* pairing.issueLegacy()
         expect(legacy.expires_in).toBe(300)
         expect(legacy.code).toMatch(/^[A-Za-z0-9_-]{22}$/)
+        expect("id" in legacy).toBe(false)
 
-        // Legacy consumption has no guess limits and never burns the code.
         for (let i = 0; i < 15; i++) {
           expect(yield* pairing.consume(`wrong-${i}`)).toBe(false)
         }
@@ -134,15 +128,15 @@ describe("ServerPairing legacy compatibility and Devices Phase 1 lifecycle", () 
       }),
     ))
 
-  test("issueWords caps active codes at 8 and evicts the oldest with onClose('cancelled')", () =>
+  test("issueToken caps active codes at 8 and evicts the oldest with onClose('cancelled')", () =>
     runWithPairing(
       Effect.gen(function* () {
         const pairing = yield* ServerPairing.Service
         const closed: Array<{ id: string; reason: ServerPairing.CloseReason }> = []
-        const issued: Array<ServerPairing.IssuedWordInvitation> = []
+        const issued: Array<ServerPairing.IssuedTokenInvitation> = []
 
         for (let i = 0; i < 8; i++) {
-          const inv = yield* pairing.issueWords({
+          const inv = yield* pairing.issueToken({
             publishHook: {
               onClose: (reason, ctx) => {
                 closed.push({ id: ctx.id, reason })
@@ -152,134 +146,105 @@ describe("ServerPairing legacy compatibility and Devices Phase 1 lifecycle", () 
           expect(inv.id.startsWith("pair_")).toBe(true)
           expect(inv.expires_in).toBe(300)
           expect(inv.workerOnly).toBe(false)
-          expect(ServerPairing.parseWordCode(inv.code).ok).toBe(true)
+          expect(ServerPairing.parsePairToken(inv.code, { allowUrl: false }).ok).toBe(true)
           issued.push(inv)
         }
         expect(yield* pairing.activeCount()).toBe(8)
         expect(closed).toEqual([])
 
         // 9th invitation evicts the 1st.
-        const ninth = yield* pairing.issueWords()
+        const ninth = yield* pairing.issueToken()
         expect(yield* pairing.activeCount()).toBe(8)
         expect(closed).toEqual([{ id: issued[0].id, reason: "cancelled" }])
         expect(yield* pairing.status(issued[0].id)).toEqual({ state: "cancelled" })
         expect(yield* pairing.status(ninth.id)).toEqual({ state: "pending" })
 
-        // Evicted 1st code cannot be redeemed; 2nd code still works.
+        // Evicted 1st code cannot be redeemed; 2nd code works with surrounding ASCII whitespace.
         const evictedRes = yield* pairing.consumeHttp(issued[0].code)
         expect(evictedRes).toEqual({ ok: false, reason: "invalid_code" })
 
-        const secondRes = yield* pairing.consumeHttp(issued[1].code.toUpperCase().replaceAll("-", "   "))
+        const secondRes = yield* pairing.consumeHttp(`  ${issued[1].code}\n`)
         expect(secondRes.ok).toBe(true)
         expect(yield* pairing.status(issued[1].id)).toEqual({ state: "paired" })
       }),
     ))
 
-  test("server-wide 10-miss burn, zero-active no-op, and miss reset on success", () =>
+  test("invalid guesses and wrong case never burn active 128-bit pairing tokens", () =>
     runWithPairing(
       Effect.gen(function* () {
         const pairing = yield* ServerPairing.Service
 
-        // With 0 active codes, misses fail immediately without incrementing the counter.
+        // With 0 active codes, misses fail with no_active_codes.
         for (let i = 0; i < 15; i++) {
-          expect(yield* pairing.consumeHttp("abandon-ability-able-about")).toEqual({
+          expect(yield* pairing.consumeHttp("AAAAAAAAAAAAAAAAAAAAAA")).toEqual({
             ok: false,
             reason: "no_active_codes",
           })
         }
-        expect(yield* pairing.missCount()).toBe(0)
 
         const closed: Array<{ id: string; reason: ServerPairing.CloseReason }> = []
-        const a = yield* pairing.issueWords({
+        const a = yield* pairing.issueToken({
           onClose: (reason, ctx) => {
             closed.push({ id: ctx.id, reason })
           },
         })
-        const b = yield* pairing.issueWords({
-          onClose: (reason, ctx) => {
-            closed.push({ id: ctx.id, reason })
-          },
-        })
-        const c = yield* pairing.issueWords({
+        const b = yield* pairing.issueToken({
           onClose: (reason, ctx) => {
             closed.push({ id: ctx.id, reason })
           },
         })
 
-        // normalizeCodeForRedirect never touches miss count.
-        expect(pairing.normalizeCodeForRedirect("Violin Garden Tiger Lamp")).toBe("violin-garden-tiger-lamp")
-        expect(yield* pairing.missCount()).toBe(0)
-
-        // 9 wrong guesses do not burn active invitations.
-        for (let i = 0; i < 9; i++) {
-          expect(yield* pairing.consumeHttp("not-a-valid-code")).toEqual({
+        // More than 10 wrong guesses must not burn active invitations.
+        for (let i = 0; i < 25; i++) {
+          expect(yield* pairing.consumeHttp(`not-a-valid-code-${i}`)).toEqual({
             ok: false,
             reason: "invalid_code",
           })
         }
-        expect(yield* pairing.missCount()).toBe(9)
-        expect(yield* pairing.activeCount()).toBe(3)
+        // Flipping case must fail (tokens are case-sensitive).
+        const flipped = a.code === a.code.toLowerCase() ? a.code.toUpperCase() : a.code.toLowerCase()
+        expect(yield* pairing.consumeHttp(flipped)).toEqual({ ok: false, reason: "invalid_code" })
+        expect(yield* pairing.activeCount()).toBe(2)
         expect(closed).toEqual([])
 
-        // Redeeming `a` resets misses back to 0.
-        const ok = yield* pairing.consumeHttp(a.code, { id: "dev_1", name: "Phone", role: "client" })
-        expect(ok.ok).toBe(true)
-        expect(yield* pairing.missCount()).toBe(0)
+        const okA = yield* pairing.consumeHttp(a.code, { id: "dev_1", name: "Phone", role: "client" })
+        expect(okA.ok).toBe(true)
         expect(yield* pairing.status(a.id)).toEqual({
           state: "paired",
           device: { id: "dev_1", name: "Phone", role: "client" },
         })
-
-        // Now 9 more misses are tolerated; the 10th burns ALL remaining active invitations (b and c).
-        for (let i = 0; i < 9; i++) {
-          expect(yield* pairing.consumeHttp("garbage")).toEqual({ ok: false, reason: "invalid_code" })
-        }
-        expect(yield* pairing.missCount()).toBe(9)
-        expect(yield* pairing.activeCount()).toBe(2)
-
-        expect(yield* pairing.consumeHttp("garbage-10")).toEqual({ ok: false, reason: "guess_limit" })
-        expect(yield* pairing.missCount()).toBe(0)
-        expect(yield* pairing.activeCount()).toBe(0)
-        expect(closed).toEqual([
-          { id: b.id, reason: "guess_limit" },
-          { id: c.id, reason: "guess_limit" },
-        ])
-        expect(yield* pairing.status(b.id)).toEqual({ state: "guess_limit" })
-        expect(yield* pairing.status(c.id)).toEqual({ state: "guess_limit" })
-
-        // Burned codes now see zero active codes.
-        expect(yield* pairing.consumeHttp(b.code)).toEqual({ ok: false, reason: "no_active_codes" })
+        expect(yield* pairing.status(b.id)).toEqual({ state: "pending" })
+        expect((yield* pairing.consumeHttp(b.code)).ok).toBe(true)
       }),
     ))
 
-  test("60-second just-redeemed set protects racing mobile QR requests (HTTP and P2P) from counting misses", () =>
+  test("60-second just-redeemed set distinguishes racing mobile QR requests (HTTP and P2P)", () =>
     runWithPairing(
       Effect.gen(function* () {
         const pairing = yield* ServerPairing.Service
         const used: Array<{ id: string; device?: ServerPairing.DeviceSummary }> = []
 
-        const inv1 = yield* pairing.issueWords({
+        const inv1 = yield* pairing.issueToken({
           onUsed: (device, ctx) => {
             used.push({ id: ctx.id, device })
           },
         })
-        const inv2 = yield* pairing.issueWords({
+        const inv2 = yield* pairing.issueToken({
           onUsed: (device, ctx) => {
             used.push({ id: ctx.id, device })
           },
         })
-        const inv3 = yield* pairing.issueWords()
+        const inv3 = yield* pairing.issueToken()
 
-        // HTTP redemption: racing URLs hit just-redeemed without incrementing misses.
+        // HTTP redemption: racing URLs hit just-redeemed.
         const win = yield* pairing.consumeHttp(inv1.code, { id: "dev_ios", name: "iPhone", role: "client" })
         expect(win.ok).toBe(true)
         expect(used).toEqual([{ id: inv1.id, device: { id: "dev_ios", name: "iPhone", role: "client" } }])
 
         for (let i = 0; i < 12; i++) {
-          const race = yield* pairing.consumeHttp(inv1.code.toUpperCase().replaceAll("-", " "))
+          const race = yield* pairing.consumeHttp(` ${inv1.code} `)
           expect(race).toEqual({ ok: false, reason: "just_redeemed" })
         }
-        expect(yield* pairing.missCount()).toBe(0)
         expect(yield* pairing.activeCount()).toBe(2)
 
         // P2P redemption also marks the code used and inserts into just-redeemed.
@@ -292,28 +257,25 @@ describe("ServerPairing legacy compatibility and Devices Phase 1 lifecycle", () 
         })
         expect(used[1]).toEqual({ id: inv2.id, device: { id: "gpu-1", name: "gpu-1", role: "worker" } })
 
-        // Racing HTTP request for inv2 hits just-redeemed and does NOT increment misses.
+        // Racing HTTP request for inv2 hits just-redeemed.
         expect(yield* pairing.consumeHttp(inv2.code)).toEqual({ ok: false, reason: "just_redeemed" })
-        expect(yield* pairing.missCount()).toBe(0)
 
         // At 59s, still in just-redeemed.
         yield* TestClock.adjust("59 seconds")
         expect(yield* pairing.consumeHttp(inv1.code)).toEqual({ ok: false, reason: "just_redeemed" })
-        expect(yield* pairing.missCount()).toBe(0)
 
-        // At 60s, just-redeemed expires; retrying inv1 while inv3 is active counts as a miss.
+        // At 60s, just-redeemed expires; retrying inv1 while inv3 is active returns invalid_code.
         yield* TestClock.adjust("1 seconds")
         expect(yield* pairing.consumeHttp(inv1.code)).toEqual({ ok: false, reason: "invalid_code" })
-        expect(yield* pairing.missCount()).toBe(1)
         expect(yield* pairing.status(inv3.id)).toEqual({ state: "pending" })
       }),
     ))
 
-  test("workerOnly invitations are refused at /auth/connect without consuming or counting misses", () =>
+  test("workerOnly invitations are refused at /auth/connect without consuming them", () =>
     runWithPairing(
       Effect.gen(function* () {
         const pairing = yield* ServerPairing.Service
-        const worker = yield* pairing.issueWords({ workerName: "gpu-1" })
+        const worker = yield* pairing.issueToken({ workerName: "gpu-1" })
         expect(worker.workerOnly).toBe(true)
         expect(worker.workerName).toBe("gpu-1")
 
@@ -324,7 +286,6 @@ describe("ServerPairing legacy compatibility and Devices Phase 1 lifecycle", () 
         for (let i = 0; i < 12; i++) {
           expect(yield* pairing.consumeHttp(worker.code)).toEqual({ ok: false, reason: "worker_only" })
         }
-        expect(yield* pairing.missCount()).toBe(0)
         expect(yield* pairing.activeCount()).toBe(1)
         expect(yield* pairing.status(worker.id)).toEqual({ state: "pending" })
 
@@ -337,25 +298,76 @@ describe("ServerPairing legacy compatibility and Devices Phase 1 lifecycle", () 
       }),
     ))
 
+  test("reserveP2p blocks concurrent HTTP redemption and duplicate claims while honoring cancel and expiry", () =>
+    runWithPairing(
+      Effect.gen(function* () {
+        const pairing = yield* ServerPairing.Service
+
+        // 1. P2P reservation blocks HTTP, duplicate reserveP2p, and wrong/missing claimId; matching claimId commits.
+        const inv1 = yield* pairing.issueToken()
+        const claim1 = yield* pairing.reserveP2p(inv1.id)
+        expect(claim1).toBeDefined()
+        expect(yield* pairing.reserveP2p(inv1.id)).toBeUndefined()
+        expect(yield* pairing.consumeHttp(inv1.code)).toEqual({ ok: false, reason: "just_redeemed" })
+        expect(yield* pairing.status(inv1.id)).toEqual({ state: "pending" })
+        expect(yield* pairing.consumeP2p(inv1.id, { id: "dev_1", role: "client" })).toBe(false)
+        expect(yield* pairing.consumeP2p(inv1.id, { id: "dev_1", role: "client" }, "claim_wrong")).toBe(false)
+        expect(yield* pairing.consumeP2p(inv1.id, { id: "dev_1", name: "Phone", role: "client" }, claim1)).toBe(true)
+        expect(yield* pairing.consumeP2p(inv1.id, { id: "dev_1", role: "client" }, claim1)).toBe(false)
+        expect(yield* pairing.status(inv1.id)).toEqual({
+          state: "paired",
+          device: { id: "dev_1", name: "Phone", role: "client" },
+        })
+
+        // 2. HTTP redemption first prevents P2P reservation.
+        const inv2 = yield* pairing.issueToken()
+        expect((yield* pairing.consumeHttp(inv2.code)).ok).toBe(true)
+        expect(yield* pairing.reserveP2p(inv2.id)).toBeUndefined()
+
+        // 3. Cancellation and policy cancelAll invalidate an in-flight reservation.
+        const inv3 = yield* pairing.issueToken()
+        const claim3 = yield* pairing.reserveP2p(inv3.id)
+        expect(claim3).toBeDefined()
+        expect(yield* pairing.cancel(inv3.id, "cancelled")).toBe(true)
+        expect(yield* pairing.consumeP2p(inv3.id, { id: "dev_3", role: "client" }, claim3)).toBe(false)
+        expect(yield* pairing.status(inv3.id)).toEqual({ state: "cancelled" })
+
+        const inv4 = yield* pairing.issueToken()
+        const claim4 = yield* pairing.reserveP2p(inv4.id)
+        expect(claim4).toBeDefined()
+        expect(yield* pairing.cancelAll("policy")).toBe(1)
+        expect(yield* pairing.consumeP2p(inv4.id, { id: "dev_4", role: "client" }, claim4)).toBe(false)
+        expect(yield* pairing.status(inv4.id)).toEqual({ state: "policy" })
+
+        // 4. Expiry invalidates an in-flight reservation.
+        const inv5 = yield* pairing.issueToken()
+        const claim5 = yield* pairing.reserveP2p(inv5.id)
+        expect(claim5).toBeDefined()
+        yield* TestClock.adjust(ServerPairing.TTL)
+        expect(yield* pairing.consumeP2p(inv5.id, { id: "dev_5", role: "client" }, claim5)).toBe(false)
+        expect(yield* pairing.status(inv5.id)).toEqual({ state: "expired" })
+      }),
+    ))
+
   test("cancel, cancelAll, expiry, setPairedDevice, terminal retention, and fault-isolated hooks", () =>
     runWithPairing(
       Effect.gen(function* () {
         const pairing = yield* ServerPairing.Service
         const events: Array<string> = []
 
-        const inv1 = yield* pairing.issueWords({
+        const inv1 = yield* pairing.issueToken({
           onClose: (reason) => {
             events.push(`inv1:${reason}`)
             throw new Error("boom in hook")
           },
         })
-        const inv2 = yield* pairing.issueWords({
+        const inv2 = yield* pairing.issueToken({
           onClose: (reason) =>
             Effect.sync(() => {
               events.push(`inv2:${reason}`)
             }),
         })
-        const inv3 = yield* pairing.issueWords({
+        const inv3 = yield* pairing.issueToken({
           onClose: (reason) => {
             events.push(`inv3:${reason}`)
           },
@@ -375,26 +387,20 @@ describe("ServerPairing legacy compatibility and Devices Phase 1 lifecycle", () 
           device: { id: "dev_web", name: "Web", role: "client" },
         })
 
-        // cancelAll("policy") clears remaining active codes and resets misses.
-        yield* pairing.consumeHttp("bad-code")
-        expect(yield* pairing.missCount()).toBe(1)
+        // cancelAll("policy") clears remaining active codes.
         expect(yield* pairing.cancelAll("policy")).toBe(1)
-        expect(yield* pairing.missCount()).toBe(0)
         expect(yield* pairing.status(inv2.id)).toEqual({ state: "policy" })
         expect(events).toEqual(["inv1:cancelled", "inv2:policy"])
 
-        // Passive TTL expiry after 5 minutes fires onClose("expired") and clears misses.
-        const inv4 = yield* pairing.issueWords({
+        // Passive TTL expiry after 5 minutes fires onClose("expired").
+        const inv4 = yield* pairing.issueToken({
           onClose: (reason) => {
             events.push(`inv4:${reason}`)
           },
         })
-        yield* pairing.consumeHttp("bad-code-again")
-        expect(yield* pairing.missCount()).toBe(1)
 
         yield* TestClock.adjust("5 minutes")
         expect(yield* pairing.status(inv4.id)).toEqual({ state: "expired" })
-        expect(yield* pairing.missCount()).toBe(0)
         expect(events).toEqual(["inv1:cancelled", "inv2:policy", "inv4:expired"])
         // Earlier terminal statuses have now passed their 5-minute retention.
         expect(yield* pairing.status(inv1.id)).toBeUndefined()
@@ -500,6 +506,33 @@ describe("DeviceStreamTracker", () => {
     expect(tracker.activeCount()).toBe(0)
   })
 
+  test("revokeMatching(isDevicePrincipal) closes device and worker handles (including worker:password) without closing password or legacy sessions", () => {
+    const tracker = DeviceStreamTracker.make()
+    const closed: string[] = []
+    const legacyHash = "a".repeat(64)
+    for (const id of [
+      DeviceStreamTracker.PASSWORD_PRINCIPAL_ID,
+      "old_legacy1",
+      legacyHash,
+      "dev_client1",
+      "gpu-1",
+      DeviceStreamTracker.workerPrincipalId("password"),
+      "worker::handshake",
+    ]) {
+      tracker.register(id, { close: () => closed.push(id) })
+    }
+
+    expect(tracker.revokeMatching(DeviceStreamTracker.isDevicePrincipal)).toBe(4)
+    expect(closed.sort()).toEqual(["dev_client1", "gpu-1", "worker::handshake", "worker:password"])
+    expect(tracker.activeCount(DeviceStreamTracker.PASSWORD_PRINCIPAL_ID)).toBe(1)
+    expect(tracker.activeCount("old_legacy1")).toBe(1)
+    expect(tracker.activeCount(legacyHash)).toBe(1)
+
+    // Policy deny (revokeAllPaired) also closes legacy sessions while still leaving password open.
+    expect(tracker.revokeAllPaired()).toBe(2)
+    expect(tracker.activeCount(DeviceStreamTracker.PASSWORD_PRINCIPAL_ID)).toBe(1)
+  })
+
   test("scoped track helper unregisters automatically and layer finalizer closes remaining handles", async () => {
     let closed = 0
     const scope = await Effect.runPromise(Scope.make())
@@ -541,7 +574,6 @@ describe("ServerAuth Principal, principal-bound file tickets, and URL redaction"
     const client: ServerAuth.Principal = { kind: "client_token", deviceId: "dev_123", tokenHash: "h1" }
     const legacy: ServerAuth.Principal = { kind: "legacy_session", tokenHash: "old_abc" }
     const p2p: ServerAuth.Principal = { kind: "p2p_client", deviceId: "dev_p2p", key: "k1" }
-    const worker: ServerAuth.Principal = { kind: "worker", machineId: "gpu-1", key: "k2" }
 
     expect(ServerAuth.principalId(pw)).toBe("password")
     expect(ServerAuth.isPairedPrincipal(pw)).toBe(false)
@@ -551,8 +583,6 @@ describe("ServerAuth Principal, principal-bound file tickets, and URL redaction"
     expect(ServerAuth.isPairedPrincipal(legacy)).toBe(true)
     expect(ServerAuth.principalId(p2p)).toBe("dev_p2p")
     expect(ServerAuth.isPairedPrincipal(p2p)).toBe(true)
-    expect(ServerAuth.principalId(worker)).toBe("gpu-1")
-    expect(ServerAuth.isPairedPrincipal(worker)).toBe(true)
     expect(ServerAuth.hashToken("hello")).toBe(createHash("sha256").update("hello").digest("hex"))
   })
 
@@ -607,19 +637,19 @@ describe("ServerAuth Principal, principal-bound file tickets, and URL redaction"
     ).toBe(false)
     expect(checkedRevoked).toBe(false)
 
-    // Cross-domain isolation: principal ticket cannot pass legacy file ticket, session, or Basic auth.
-    expect(ServerAuth.verifyFileTicket(issued.ticket, path, config, now)).toBe(false)
+    // Cross-domain isolation: principal ticket cannot pass session or Basic auth.
     expect(ServerAuth.verifySession(issued.ticket, config)).toBe(false)
     expect(
       ServerAuth.authorized({ username: "opencode", password: Redacted.make(issued.ticket) }, config),
     ).toBe(false)
 
-    // Legacy file ticket & session token cannot pass verifyPrincipalFileTicket.
-    const legacyFile = ServerAuth.issueFileTicket(config, path, now)
+    // Removed v1 file ticket (2-part, no principal ID) & session token cannot pass verifyPrincipalFileTicket.
+    const v1Exp = String(Math.floor(now / 1000) + ServerAuth.FILE_TICKET_TTL_SECONDS)
+    const v1Key = createHmac("sha256", "secret").update("opencode-machine-file-v1").digest()
+    const v1Mac = createHmac("sha256", v1Key).update(`${v1Exp}\n${path}`).digest("base64url")
     const session = ServerAuth.issueSession(config, now)
-    if (!legacyFile || !session) throw new Error("Expected legacy tokens")
-    expect(ServerAuth.verifyFileTicket(legacyFile.ticket, path, config, now)).toBe(true)
-    expect(ServerAuth.verifyPrincipalFileTicket(legacyFile.ticket, path, config, () => false, now)).toBe(false)
+    if (!session) throw new Error("Expected session token")
+    expect(ServerAuth.verifyPrincipalFileTicket(`${v1Exp}.${v1Mac}`, path, config, () => false, now)).toBe(false)
     expect(ServerAuth.verifyPrincipalFileTicket(session, path, config, () => false, now)).toBe(false)
 
     // Missing password or empty principalId refuses issuance.
